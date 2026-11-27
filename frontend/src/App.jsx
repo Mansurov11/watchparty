@@ -17,7 +17,24 @@ async function api(path, { method = 'GET', body, token } = {}) {
 
 const fmt = ts => new Date(ts * 1000).toLocaleString('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 const letter = u => (u.display || u.username || '?').replace('@', '')[0]?.toUpperCase()
-const Avatar = ({ user, size = 40 }) => <div className="avatar" style={{ width: size, height: size, fontSize: size * 0.42 }}>{letter(user)}</div>
+const Avatar = ({ user, size = 40 }) => user.avatar
+  ? <img className="avatar" src={user.avatar} alt="" style={{ width: size, height: size }} />
+  : <div className="avatar" style={{ width: size, height: size, fontSize: size * 0.42 }}>{letter(user)}</div>
+
+// картинка -> квадрат 256x256 JPEG (≈20 КБ), чтобы фото легко хранилось в базе
+function toAvatar(file) {
+  return new Promise((res, rej) => {
+    const img = new Image(), url = URL.createObjectURL(file)
+    img.onload = () => {
+      const S = 256, c = document.createElement('canvas'); c.width = c.height = S
+      const m = Math.min(img.width, img.height)
+      c.getContext('2d').drawImage(img, (img.width - m) / 2, (img.height - m) / 2, m, m, 0, 0, S, S)
+      URL.revokeObjectURL(url); res(c.toDataURL('image/jpeg', 0.85))
+    }
+    img.onerror = () => rej(new Error('Не удалось открыть картинку. Попробуйте JPG или PNG.'))
+    img.src = url
+  })
+}
 
 // ---------- YouTube-плеер (IFrame API) ----------
 let ytPromise
@@ -274,6 +291,18 @@ function Profile({ token, user, setUser, go, onLogout }) {
       setUser(u); setDisplay(u.display); setUsername(u.username); setMsg({ t: 'Сохранено', bad: false })
     } catch (err) { setMsg({ t: err.message, bad: true }) }
   }
+  async function pickPhoto(e) {
+    const f = e.target.files[0]; e.target.value = ''
+    if (!f) return
+    try {
+      const avatar = await toAvatar(f)
+      setUser(await api('/me', { method: 'PATCH', body: { avatar }, token })); setMsg({ t: 'Фото обновлено', bad: false })
+    } catch (err) { setMsg({ t: err.message, bad: true }) }
+  }
+  async function removePhoto() {
+    try { setUser(await api('/me', { method: 'PATCH', body: { avatar: '' }, token })) }
+    catch (err) { setMsg({ t: err.message, bad: true }) }
+  }
   async function again(h) {
     const { pin } = await api('/rooms', { method: 'POST', body: { video: h.video, title: h.title }, token }); go({ name: 'room', pin })
   }
@@ -283,7 +312,14 @@ function Profile({ token, user, setUser, go, onLogout }) {
       <TopBar user={user} go={go} />
       <div className="profile">
         <form className="glass" onSubmit={save}>
-          <div className="who"><Avatar user={user} size={72} /><div><h2>{user.display}</h2><span className="muted">{user.username}</span></div></div>
+          <div className="who">
+            <label className="clickable avatarpick" title="Сменить фото">
+              <Avatar user={user} size={72} /><span>Изменить</span>
+              <input type="file" accept="image/*" hidden onChange={pickPhoto} />
+            </label>
+            <div><h2>{user.display}</h2><span className="muted">{user.username}</span></div>
+          </div>
+          {user.avatar && <button type="button" className="ghost sm" onClick={removePhoto}>Удалить фото</button>}
           <label className="muted small">Имя</label>
           <input value={display} maxLength={30} onChange={e => setDisplay(e.target.value)} />
           <label className="muted small">Юзернейм</label>
@@ -323,6 +359,7 @@ function Room({ pin, token, me, onLeave }) {
   const [vol, setVol] = useState(1)
   const isAdmin = !!people.find(p => p.id === me.id)?.admin
 
+  const avatars = useRef({})
   const vid = useRef(), ws = useRef(), recorder = useRef(), chatEnd = useRef()
   const ctl = useRef(null), screen = useRef(), localRef = useRef(), volRef = useRef(1)
   const remote = useRef(false), pending = useRef(null), curVideo = useRef('')
@@ -354,7 +391,7 @@ function Room({ pin, token, me, onLeave }) {
       if (m.type === 'state') {
         pending.current = m; setTitle(m.title)
         if (m.video !== curVideo.current) { curVideo.current = m.video; setVideo(m.video) } else apply(m)
-      } else if (m.type === 'users') setPeople(m.users)
+      } else if (m.type === 'users') { m.users.forEach(p => { avatars.current[p.id] = p.avatar }); setPeople(m.users) }
       else if (m.type === 'join') toast(`${m.name} подключился к комнате`)
       else if (m.type === 'leave') toast(`${m.name} вышел из комнаты`)
       else setMsgs(x => [...x, m])
@@ -442,7 +479,7 @@ function Room({ pin, token, me, onLeave }) {
               {msgs.length === 0 && <p className="muted center-text">Пока тихо. Напишите сообщение или запишите голосовое.</p>}
               {msgs.map((m, i) => (
                 <div key={i} className={'msg' + (m.uid === me.id ? ' mine' : '')}>
-                  <small>{m.user}</small>
+                  <small className="who-line"><Avatar user={{ display: m.user, avatar: avatars.current[m.uid] }} size={18} />{m.user}</small>
                   {m.type === 'voice' ? <audio controls src={m.audio} /> : <p>{m.text}</p>}
                 </div>
               ))}
@@ -458,7 +495,7 @@ function Room({ pin, token, me, onLeave }) {
             <div className="log">
               {people.map(p => (
                 <div key={p.id + p.username} className="person">
-                  <Avatar user={{ display: p.name }} size={34} />
+                  <Avatar user={{ display: p.name, avatar: p.avatar }} size={34} />
                   <div className="grow"><b>{p.name}</b> <span className="muted small">{p.username}</span></div>
                   <span className={'badge' + (p.admin ? ' admin' : '')}>{p.admin ? 'Админ' : 'Зритель'}</span>
                   {isAdmin && p.id !== me.id && <button className="ghost sm" onClick={() => send({ type: 'role', id: p.id, admin: !p.admin })}>{p.admin ? 'Снять' : 'Сделать админом'}</button>}

@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 SECRET = os.getenv("SECRET", "change-me-in-production")
-DATA_DIR = Path(os.getenv("DATA_DIR", "."))
+DATA_DIR = Path(os.getenv("DATA_DIR", "."))   # на хостинге сюда можно подключить постоянный диск
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS = DATA_DIR / "uploads"; UPLOADS.mkdir(exist_ok=True)
 
@@ -17,6 +17,12 @@ db.executescript("""
 create table if not exists users(id integer primary key, username text unique, display text, pw text, salt text);
 create table if not exists history(id integer primary key, user_id integer, title text, video text, ts real);
 """)
+
+try:  # добавляем колонку для фото, если базы старые
+    db.execute("alter table users add column avatar text default ''")
+    db.commit()
+except sqlite3.OperationalError:
+    pass
 
 app = FastAPI()
 app.mount("/media", StaticFiles(directory=UPLOADS), name="media")
@@ -34,6 +40,7 @@ class RoomIn(BaseModel):
 class ProfileIn(BaseModel):
     display: str | None = None
     username: str | None = None
+    avatar: str | None = None
 
 
 # ---------- helpers ----------
@@ -47,10 +54,10 @@ def norm_username(s, strict=True):
     return "@" + s.lower()
 
 def row_to_user(row):
-    return {"id": row[0], "username": row[1], "display": row[2]}
+    return {"id": row[0], "username": row[1], "display": row[2], "avatar": row[3] or ""}
 
 def get_user(uid):
-    row = db.execute("select id,username,display from users where id=?", (uid,)).fetchone()
+    row = db.execute("select id,username,display,avatar from users where id=?", (uid,)).fetchone()
     return row_to_user(row) if row else None
 
 def make_token(uid):
@@ -112,6 +119,10 @@ def update_me(p: ProfileIn, authorization: str = Header("")):
         if not d:
             raise HTTPException(400, "Имя не может быть пустым")
         db.execute("update users set display=? where id=?", (d, u["id"]))
+    if p.avatar is not None:
+        if p.avatar and (not p.avatar.startswith("data:image/") or len(p.avatar) > 150_000):
+            raise HTTPException(400, "Фото слишком большое или это не картинка")
+        db.execute("update users set avatar=? where id=?", (p.avatar, u["id"]))
     if p.username is not None:
         new = norm_username(p.username)
         try:
@@ -204,7 +215,7 @@ def state(r):
 
 def users_msg(r):
     return {"type": "users", "users": [
-        {"id": u["id"], "name": u["display"], "username": u["username"], "admin": u["id"] in r["admins"]}
+        {"id": u["id"], "name": u["display"], "username": u["username"], "avatar": u.get("avatar", ""), "admin": u["id"] in r["admins"]}
         for u in r["users"].values()]}
 
 async def broadcast(r, msg, skip=None):
@@ -285,7 +296,8 @@ async def room_ws(sock: WebSocket, pin: str, token: str = ""):
         else:
             rooms.pop(pin, None)
 
-# ---------- Отдаём собранный сайт (для хостинга) ----------
+
+# ---------- Отдаём собранный сайт (для хостинга: один сервис вместо двух) ----------
 DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 if (DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
