@@ -121,7 +121,7 @@ function Auth({ onAuth }) {
   return (
     <div className="center">
       <form className="glass auth" onSubmit={submit}>
-        <h1>Вместе</h1>
+        <h1>WatchTogether</h1>
         <p className="muted">Смотрите видео с друзьями — всё синхронно.</p>
         <div className="tabs">
           <button type="button" className={mode === 'login' ? 'on' : ''} onClick={() => setMode('login')}>Вход</button>
@@ -233,7 +233,7 @@ function VideoPicker({ token, onPick, onClose }) {
 function TopBar({ user, go }) {
   return (
     <header className="top">
-      <b className="logo clickable" onClick={() => go({ name: 'home' })}>Вместе</b>
+      <b className="logo clickable" onClick={() => go({ name: 'home' })}>WatchTogether</b>
       <span className="grow" />
       <button className="ghost profilebtn" onClick={() => go({ name: 'profile' })}>
         <Avatar user={user} size={28} /> {user.display}
