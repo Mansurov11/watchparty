@@ -12,16 +12,45 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "."))   # на хостинге сюда �
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS = DATA_DIR / "uploads"; UPLOADS.mkdir(exist_ok=True)
 
-db = sqlite3.connect(str(DATA_DIR / "watch.db"), check_same_thread=False)
-db.executescript("""
-create table if not exists users(id integer primary key, username text unique, display text, pw text, salt text);
-create table if not exists history(id integer primary key, user_id integer, title text, video text, ts real);
-""")
+# ---------- База данных: Postgres на хостинге (если задан DATABASE_URL), SQLite у тебя дома ----------
+import threading
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+PG = bool(DATABASE_URL)
+LOCK = threading.Lock()
+if PG:
+    import psycopg
+    INTEGRITY = (sqlite3.IntegrityError, psycopg.errors.UniqueViolation)
+    _pg = {"conn": None}
+else:
+    INTEGRITY = (sqlite3.IntegrityError,)
+    _lite = sqlite3.connect(str(DATA_DIR / "watch.db"), check_same_thread=False, isolation_level=None)
 
-try:  # добавляем колонку для фото, если базы старые
-    db.execute("alter table users add column avatar text default ''")
-    db.commit()
-except sqlite3.OperationalError:
+def sql(query, params=(), fetch=None):
+    """Один запрос к базе. fetch: None | "one" | "all"."""
+    with LOCK:
+        if not PG:
+            cur = _lite.execute(query, params)
+            return cur.fetchone() if fetch == "one" else cur.fetchall() if fetch == "all" else None
+        q = query.replace("?", "%s")
+        for attempt in (1, 2):   # если соединение оборвалось (база «засыпала») — переподключаемся
+            try:
+                if _pg["conn"] is None or _pg["conn"].closed:
+                    _pg["conn"] = psycopg.connect(DATABASE_URL, autocommit=True)
+                cur = _pg["conn"].execute(q, params)
+                return cur.fetchone() if fetch == "one" else cur.fetchall() if fetch == "all" else None
+            except psycopg.OperationalError:
+                _pg["conn"] = None
+                if attempt == 2:
+                    raise
+
+_ID = "serial primary key" if PG else "integer primary key"
+_TS = "double precision" if PG else "real"
+sql(f"create table if not exists users(id {_ID}, username text unique, display text, pw text, salt text, avatar text default '')")
+sql(f"create table if not exists history(id {_ID}, user_id integer, title text, video text, ts {_TS})")
+sql("create index if not exists hist_user on history(user_id, ts)")
+try:  # для старых локальных баз без колонки фото
+    sql("alter table users add column avatar text default ''")
+except Exception:
     pass
 
 app = FastAPI()
@@ -57,7 +86,7 @@ def row_to_user(row):
     return {"id": row[0], "username": row[1], "display": row[2], "avatar": row[3] or ""}
 
 def get_user(uid):
-    row = db.execute("select id,username,display,avatar from users where id=?", (uid,)).fetchone()
+    row = sql("select id,username,display,avatar from users where id=?", (uid,), "one")
     return row_to_user(row) if row else None
 
 def make_token(uid):
@@ -78,10 +107,9 @@ def current_user(authorization: str):
 def add_history(uid, title, video):
     if not video:
         return
-    db.execute("delete from history where user_id=? and video=?", (uid, video))
-    db.execute("insert into history(user_id,title,video,ts) values(?,?,?,?)",
-               (uid, title or video.split("/")[-1][:80], video, time.time()))
-    db.commit()
+    sql("delete from history where user_id=? and video=?", (uid, video))
+    sql("insert into history(user_id,title,video,ts) values(?,?,?,?)",
+        (uid, title or video.split("/")[-1][:80], video, time.time()))
 
 
 # ---------- Регистрация / вход / профиль ----------
@@ -93,16 +121,15 @@ def register(c: Cred):
     salt = secrets.token_hex(8)
     display = c.display.strip()[:30] or username.lstrip("@")
     try:
-        cur = db.execute("insert into users(username,display,pw,salt) values(?,?,?,?)",
-                         (username, display, hash_pw(c.password, salt), salt))
-        db.commit()
-    except sqlite3.IntegrityError:
+        uid = sql("insert into users(username,display,pw,salt) values(?,?,?,?) returning id",
+                  (username, display, hash_pw(c.password, salt), salt), "one")[0]
+    except INTEGRITY:
         raise HTTPException(400, "Такой юзернейм уже занят")
-    return {"token": make_token(cur.lastrowid), "user": get_user(cur.lastrowid)}
+    return {"token": make_token(uid), "user": get_user(uid)}
 
 @app.post("/api/login")
 def login(c: Cred):
-    row = db.execute("select id,pw,salt from users where username=?", (norm_username(c.username, False),)).fetchone()
+    row = sql("select id,pw,salt from users where username=?", (norm_username(c.username, False),), "one")
     if not row or hash_pw(c.password, row[2]) != row[1]:
         raise HTTPException(400, "Неверный юзернейм или пароль")
     return {"token": make_token(row[0]), "user": get_user(row[0])}
@@ -118,24 +145,23 @@ def update_me(p: ProfileIn, authorization: str = Header("")):
         d = p.display.strip()[:30]
         if not d:
             raise HTTPException(400, "Имя не может быть пустым")
-        db.execute("update users set display=? where id=?", (d, u["id"]))
+        sql("update users set display=? where id=?", (d, u["id"]))
     if p.avatar is not None:
         if p.avatar and (not p.avatar.startswith("data:image/") or len(p.avatar) > 150_000):
             raise HTTPException(400, "Фото слишком большое или это не картинка")
-        db.execute("update users set avatar=? where id=?", (p.avatar, u["id"]))
+        sql("update users set avatar=? where id=?", (p.avatar, u["id"]))
     if p.username is not None:
         new = norm_username(p.username)
         try:
-            db.execute("update users set username=? where id=?", (new, u["id"]))
-        except sqlite3.IntegrityError:
+            sql("update users set username=? where id=?", (new, u["id"]))
+        except INTEGRITY:
             raise HTTPException(400, "Такой юзернейм уже занят")
-    db.commit()
     return get_user(u["id"])
 
 @app.get("/api/history")
 def history(authorization: str = Header("")):
     u = current_user(authorization)
-    rows = db.execute("select title,video,ts from history where user_id=? order by ts desc limit 50", (u["id"],)).fetchall()
+    rows = sql("select title,video,ts from history where user_id=? order by ts desc limit 50", (u["id"],), "all")
     return [{"title": r[0], "video": r[1], "ts": r[2]} for r in rows]
 
 
