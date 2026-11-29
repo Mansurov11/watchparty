@@ -142,7 +142,7 @@ function Auth({ onAuth }) {
   return (
     <div className="center">
       <form className="glass auth" onSubmit={submit}>
-        <h1>Вместе</h1>
+        <h1>WatchParty</h1>
         <p className="muted">Смотрите видео с друзьями — всё синхронно.</p>
         <div className="tabs">
           <button type="button" className={mode === 'login' ? 'on' : ''} onClick={() => setMode('login')}>Вход</button>
@@ -260,7 +260,7 @@ function TopBar({ token, user, go }) {
   useEffect(() => { api('/friends', { token }).then(d => setN(d.incoming.length)).catch(() => {}) }, [token])
   return (
     <header className="top">
-      <b className="logo clickable" onClick={() => go({ name: 'home' })}>Вместе</b>
+      <b className="logo clickable" onClick={() => go({ name: 'home' })}>WatchParty</b>
       <span className="grow" />
       <button className="ghost" onClick={() => go({ name: 'friends' })}>Друзья{n > 0 && <span className="count">{n}</span>}</button>
       <button className="ghost profilebtn" onClick={() => go({ name: 'profile' })}>
