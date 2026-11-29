@@ -48,6 +48,8 @@ _TS = "double precision" if PG else "real"
 sql(f"create table if not exists users(id {_ID}, username text unique, display text, pw text, salt text, avatar text default '')")
 sql(f"create table if not exists history(id {_ID}, user_id integer, title text, video text, ts {_TS})")
 sql("create index if not exists hist_user on history(user_id, ts)")
+sql(f"create table if not exists friends(id {_ID}, a integer, b integer, status text, ts {_TS})")
+sql("create unique index if not exists friends_pair on friends(a, b)")
 try:  # для старых локальных баз без колонки фото
     sql("alter table users add column avatar text default ''")
 except Exception:
@@ -163,6 +165,71 @@ def history(authorization: str = Header("")):
     u = current_user(authorization)
     rows = sql("select title,video,ts from history where user_id=? order by ts desc limit 50", (u["id"],), "all")
     return [{"title": r[0], "video": r[1], "ts": r[2]} for r in rows]
+
+
+# ---------- Друзья ----------
+class FriendIn(BaseModel):
+    username: str
+
+def room_of(uid):
+    for pin, r in rooms.items():
+        if any(x["id"] == uid for x in r["users"].values()):
+            return pin
+    return ""
+
+def users_of(rows):
+    return [{"id": r[0], "username": r[1], "display": r[2], "avatar": r[3] or ""} for r in rows]
+
+@app.get("/api/friends")
+def friends_list(authorization: str = Header("")):
+    me = current_user(authorization)["id"]
+    cols = "u.id,u.username,u.display,u.avatar"
+    friends = users_of(sql(
+        f"select {cols} from friends f join users u on u.id = case when f.a=? then f.b else f.a end "
+        "where (f.a=? or f.b=?) and f.status='accepted' order by u.display", (me, me, me), "all"))
+    for f in friends:
+        f["pin"] = room_of(f["id"])
+    incoming = users_of(sql(f"select {cols} from friends f join users u on u.id=f.a where f.b=? and f.status='pending'", (me,), "all"))
+    outgoing = users_of(sql(f"select {cols} from friends f join users u on u.id=f.b where f.a=? and f.status='pending'", (me,), "all"))
+    return {"friends": friends, "incoming": incoming, "outgoing": outgoing}
+
+@app.post("/api/friends")
+def friend_request(d: FriendIn, authorization: str = Header("")):
+    me = current_user(authorization)["id"]
+    target = sql("select id from users where username=?", (norm_username(d.username, False),), "one")
+    if not target:
+        raise HTTPException(404, "Пользователь с таким юзернеймом не найден")
+    tid = target[0]
+    if tid == me:
+        raise HTTPException(400, "Это ваш собственный аккаунт")
+    row = sql("select a,b,status from friends where (a=? and b=?) or (a=? and b=?)", (me, tid, tid, me), "one")
+    if row:
+        if row[2] == "accepted":
+            raise HTTPException(400, "Вы уже друзья")
+        if row[0] == me:
+            raise HTTPException(400, "Заявка уже отправлена, ждём ответа")
+        sql("update friends set status='accepted' where a=? and b=?", (tid, me))  # встречная заявка — сразу дружим
+        return {"status": "accepted"}
+    sql("insert into friends(a,b,status,ts) values(?,?,?,?)", (me, tid, "pending", time.time()))
+    return {"status": "pending"}
+
+@app.post("/api/friends/{uid}/accept")
+def friend_accept(uid: int, authorization: str = Header("")):
+    me = current_user(authorization)["id"]
+    sql("update friends set status='accepted' where a=? and b=? and status='pending'", (uid, me))
+    return {"ok": True}
+
+@app.post("/api/friends/{uid}/decline")
+def friend_decline(uid: int, authorization: str = Header("")):
+    me = current_user(authorization)["id"]
+    sql("delete from friends where a=? and b=? and status='pending'", (uid, me))
+    return {"ok": True}
+
+@app.delete("/api/friends/{uid}")
+def friend_remove(uid: int, authorization: str = Header("")):
+    me = current_user(authorization)["id"]
+    sql("delete from friends where (a=? and b=?) or (a=? and b=?)", (me, uid, uid, me))
+    return {"ok": True}
 
 
 # ---------- YouTube: рекомендации и поиск ----------

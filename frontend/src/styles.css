@@ -200,3 +200,11 @@ img.avatar { object-fit: cover; display: block; }
 .avatarpick:hover span { opacity: 1; }
 @media (hover: none) { .avatarpick span { opacity: 1; } }
 .who-line { display: flex; align-items: center; gap: 6px; }
+
+.bar { display: block; height: 4px; background: #fff; border-radius: 4px; margin: 12px auto 0; transition: width .3s var(--ease); max-width: 100%; }
+
+/* друзья */
+.stack { display: flex; flex-direction: column; gap: 18px; }
+.count { background: #000; color: #fff; border-radius: 99px; padding: 0 7px; font-size: 12px; margin-left: 8px; font-weight: 600; }
+.live { color: #8ff0b8; }
+.factions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }

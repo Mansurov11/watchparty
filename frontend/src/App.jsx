@@ -15,6 +15,21 @@ async function api(path, { method = 'GET', body, token } = {}) {
   return data
 }
 
+// загрузка видео с прогрессом
+function uploadVideo(file, token, onProgress) {
+  return new Promise((res, rej) => {
+    const x = new XMLHttpRequest(), fd = new FormData(); fd.append('file', file)
+    x.open('POST', '/api/upload'); x.setRequestHeader('Authorization', 'Bearer ' + token)
+    x.upload.onprogress = e => e.lengthComputable && onProgress(Math.round(e.loaded / e.total * 100))
+    x.onload = () => {
+      let d = {}; try { d = JSON.parse(x.responseText) } catch {}
+      x.status < 300 ? res(d) : rej(new Error(d.detail || 'Ошибка загрузки'))
+    }
+    x.onerror = () => rej(new Error('Связь оборвалась во время загрузки. Попробуйте файл поменьше.'))
+    x.send(fd)
+  })
+}
+
 const fmt = ts => new Date(ts * 1000).toLocaleString('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 const letter = u => (u.display || u.username || '?').replace('@', '')[0]?.toUpperCase()
 const Avatar = ({ user, size = 40 }) => user.avatar
@@ -121,7 +136,7 @@ function Auth({ onAuth }) {
   return (
     <div className="center">
       <form className="glass auth" onSubmit={submit}>
-        <h1>WatchTogether</h1>
+        <h1>Вместе</h1>
         <p className="muted">Смотрите видео с друзьями — всё синхронно.</p>
         <div className="tabs">
           <button type="button" className={mode === 'login' ? 'on' : ''} onClick={() => setMode('login')}>Вход</button>
@@ -150,6 +165,7 @@ function VideoPicker({ token, onPick, onClose }) {
   const [link, setLink] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
+  const [pct, setPct] = useState(0)
 
   useEffect(() => {
     setFeed(null); setError('')
@@ -212,29 +228,35 @@ function VideoPicker({ token, onPick, onClose }) {
           <button disabled={!link.trim() || busy} onClick={() => run('link', async () => { const id = ytId(link); return id ? { video: 'yt:' + id, title: 'YouTube · ' + id } : { video: link.trim(), title: link.trim().split('/').pop().slice(0, 80) } })}>Добавить</button>
         </>}
 
-        {tab === 'file' && (
-          <label className="drop clickable">{busy === 'file' ? 'Загружаем файл…' : 'Выбрать видеофайл на устройстве'}
-            <input type="file" accept="video/*" hidden onChange={e => {
-              const file = e.target.files[0]; if (!file) return
+        {tab === 'file' && <>
+          <label className="drop clickable">
+            {busy === 'file' ? (pct < 100 ? `Загружаем файл… ${pct}%` : 'Почти готово…') : 'Выбрать видеофайл на устройстве'}
+            {busy === 'file' && <i className="bar" style={{ width: pct + '%' }} />}
+            <input type="file" accept="video/*" hidden disabled={!!busy} onChange={e => {
+              const file = e.target.files[0]; e.target.value = ''; if (!file) return
               run('file', async () => {
-                const fd = new FormData(); fd.append('file', file)
-                const { url } = await api('/upload', { method: 'POST', body: fd, token })
+                setPct(0)
+                const { url } = await uploadVideo(file, token, setPct)
                 return { video: url, title: file.name }
               })
             }} />
           </label>
-        )}
+          <p className="muted small">Лучше всего формат .mp4. Скорость загрузки зависит от вашего интернета: не закрывайте окно, пока идёт процент.</p>
+        </>}
       </div>
     </div>
   )
 }
 
 // ---------- Верхняя панель ----------
-function TopBar({ user, go }) {
+function TopBar({ token, user, go }) {
+  const [n, setN] = useState(0)
+  useEffect(() => { api('/friends', { token }).then(d => setN(d.incoming.length)).catch(() => {}) }, [token])
   return (
     <header className="top">
-      <b className="logo clickable" onClick={() => go({ name: 'home' })}>WatchTogether</b>
+      <b className="logo clickable" onClick={() => go({ name: 'home' })}>Вместе</b>
       <span className="grow" />
+      <button className="ghost" onClick={() => go({ name: 'friends' })}>Друзья{n > 0 && <span className="count">{n}</span>}</button>
       <button className="ghost profilebtn" onClick={() => go({ name: 'profile' })}>
         <Avatar user={user} size={28} /> {user.display}
       </button>
@@ -258,7 +280,7 @@ function Home({ token, user, go }) {
 
   return (
     <div className="page">
-      <TopBar user={user} go={go} />
+      <TopBar token={token} user={user} go={go} />
       <div className="hero">
         <h1>Что смотрим сегодня?</h1>
         <p className="muted">Найдите видео, создайте комнату и позовите друзей по PIN-коду.</p>
@@ -271,6 +293,79 @@ function Home({ token, user, go }) {
         <button disabled={pin.length !== 6}>Войти</button>
       </form>
       {picker && <VideoPicker token={token} onPick={create} onClose={() => setPicker(false)} />}
+    </div>
+  )
+}
+
+// ---------- Друзья ----------
+function Friends({ token, user, go }) {
+  const [d, setD] = useState(null)
+  const [name, setName] = useState('')
+  const [msg, setMsg] = useState({ t: '', bad: false })
+  const load = () => api('/friends', { token }).then(setD).catch(err => setMsg({ t: err.message, bad: true }))
+  useEffect(() => { load(); const i = setInterval(load, 8000); return () => clearInterval(i) }, [])
+
+  const act = async fn => {
+    try { const r = await fn(); load(); return r } catch (err) { setMsg({ t: err.message, bad: true }) }
+  }
+  async function add(e) {
+    e.preventDefault()
+    const r = await act(() => api('/friends', { method: 'POST', body: { username: name }, token }))
+    if (r) { setMsg({ t: r.status === 'accepted' ? 'Вы теперь друзья!' : 'Заявка отправлена', bad: false }); setName('') }
+  }
+  const post = (id, what) => act(() => api(`/friends/${id}/${what}`, { method: 'POST', token }))
+  const remove = id => act(() => api(`/friends/${id}`, { method: 'DELETE', token }))
+  const enter = async pin => {
+    try { await api('/rooms/' + pin, { token }); go({ name: 'room', pin }) } catch (err) { setMsg({ t: err.message, bad: true }) }
+  }
+
+  const Row = ({ p, children }) => (
+    <div className="person">
+      <Avatar user={p} size={40} />
+      <div className="grow" style={{ minWidth: 0 }}>
+        <b>{p.display}</b> <span className="muted small">{p.username}</span>
+        {p.pin !== undefined && <div className="small">{p.pin ? <span className="live">● Сейчас в комнате</span> : <span className="muted">Не в комнате</span>}</div>}
+      </div>
+      <div className="factions">{children}</div>
+    </div>
+  )
+
+  return (
+    <div className="page">
+      <TopBar token={token} user={user} go={go} />
+      <div className="profile">
+        <div className="stack">
+          <form className="glass" onSubmit={add}>
+            <h2>Добавить друга</h2>
+            <p className="muted small">Введите юзернейм друга, например @alex. Он получит заявку.</p>
+            <input placeholder="@юзернейм" value={name} onChange={e => setName(e.target.value)} />
+            <button disabled={!name.trim()}>Отправить заявку</button>
+          </form>
+          {msg.t && <div className={msg.bad ? 'error' : 'ok'}>{msg.t}</div>}
+          {d && (d.incoming.length > 0 || d.outgoing.length > 0) && (
+            <div className="glass">
+              <h2>Заявки</h2>
+              {d.incoming.map(p => <Row key={p.id} p={p}>
+                <button className="sm" onClick={() => post(p.id, 'accept')}>Принять</button>
+                <button className="ghost sm" onClick={() => post(p.id, 'decline')}>Отклонить</button>
+              </Row>)}
+              {d.outgoing.map(p => <Row key={p.id} p={p}>
+                <span className="muted small">Ждём ответа</span>
+                <button className="ghost sm" onClick={() => remove(p.id)}>Отменить</button>
+              </Row>)}
+            </div>
+          )}
+        </div>
+        <div className="glass">
+          <h2>Мои друзья{d ? ` · ${d.friends.length}` : ''}</h2>
+          {d === null && <p className="muted">Загружаем…</p>}
+          {d?.friends.length === 0 && <p className="muted">Пока никого. Добавьте друга по юзернейму.</p>}
+          {d?.friends.map(p => <Row key={p.id} p={p}>
+            {p.pin && <button className="sm" onClick={() => enter(p.pin)}>Зайти</button>}
+            <button className="ghost sm" onClick={() => window.confirm(`Удалить ${p.display} из друзей?`) && remove(p.id)}>Удалить</button>
+          </Row>)}
+        </div>
+      </div>
     </div>
   )
 }
@@ -309,7 +404,7 @@ function Profile({ token, user, setUser, go, onLogout }) {
 
   return (
     <div className="page">
-      <TopBar user={user} go={go} />
+      <TopBar token={token} user={user} go={go} />
       <div className="profile">
         <form className="glass" onSubmit={save}>
           <div className="who">
@@ -545,6 +640,7 @@ export default function App() {
   let page
   if (!auth) page = <Auth onAuth={onAuth} />
   else if (view.name === 'room') page = <Room pin={view.pin} token={auth.token} me={auth.user} onLeave={() => setView({ name: 'home' })} />
+  else if (view.name === 'friends') page = <Friends token={auth.token} user={auth.user} go={setView} />
   else if (view.name === 'profile') page = <Profile token={auth.token} user={auth.user} setUser={user => save({ ...auth, user })} go={setView} onLogout={logout} />
   else page = <Home token={auth.token} user={auth.user} go={setView} />
 
