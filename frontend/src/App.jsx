@@ -30,6 +30,7 @@ function uploadVideo(file, token, onProgress) {
   })
 }
 
+const fmtTime = s => { s = Math.max(0, Math.floor(s || 0)); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, '0')}` }
 const fmt = ts => new Date(ts * 1000).toLocaleString('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 const letter = u => (u.display || u.username || '?').replace('@', '')[0]?.toUpperCase()
 const Avatar = ({ user, size = 40 }) => user.avatar
@@ -60,31 +61,36 @@ const loadYT = () => (ytPromise ||= new Promise(res => {
 }))
 const ytId = url => url.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|embed\/|shorts\/))([\w-]{11})/)?.[1]
 
-function YouTube({ id, admin, ctl, volRef, onReady, onLocal }) {
+function YouTube({ id, startAt, ctl, volRef, onReady, onLocal }) {
   const box = useRef()
   useEffect(() => {
-    let p, timer, dead = false, last = 0, lastT = Date.now()
+    let p, timer, dead = false, last = 0, lastT = 0
     loadYT().then(YT => {
       if (dead) return
       const el = document.createElement('div'); box.current.appendChild(el)
       p = new YT.Player(el, {
+        // controls всегда скрыты — и для зрителя, и для админа (у админа своя панель под плеером),
+        // поэтому смена роли больше никогда не пересоздаёт плеер и не сбрасывает время просмотра
         videoId: id, width: '100%', height: '100%',
-        playerVars: { controls: admin ? 1 : 0, disablekb: admin ? 0 : 1, rel: 0, playsinline: 1, modestbranding: 1 },
+        playerVars: { controls: 0, disablekb: 1, rel: 0, playsinline: 1, modestbranding: 1, start: Math.floor(startAt || 0) },
         events: {
           onReady: () => {
             ctl.current = {
-              time: () => p.getCurrentTime(), playing: () => p.getPlayerState() === 1,
+              time: () => p.getCurrentTime(), duration: () => p.getDuration() || 0,
+              playing: () => p.getPlayerState() === 1,
               seek: t => { last = t; lastT = Date.now(); p.seekTo(t, true) },
               play: () => p.playVideo(), pause: () => p.pauseVideo(), volume: v => p.setVolume(v * 100),
             }
-            ctl.current.volume(volRef.current); onReady()
+            ctl.current.volume(volRef.current)
+            last = p.getCurrentTime() || 0; lastT = Date.now()
+            onReady()
           },
-          onStateChange: e => { if (e.data === 1 || e.data === 2) onLocal() },
+          onStateChange: e => { if (e.data === 1 || e.data === 2) onLocal(e.data) },
         },
       })
       // перемотка на паузе не даёт события — ловим скачок времени
       timer = setInterval(() => {
-        if (!ctl.current) return
+        if (!ctl.current || !lastT) return
         const t = p.getCurrentTime?.() ?? 0, dt = (Date.now() - lastT) / 1000
         const expected = last + (p.getPlayerState?.() === 1 ? dt : 0)
         if (Math.abs(t - expected) > 1.5) onLocal()
@@ -92,7 +98,7 @@ function YouTube({ id, admin, ctl, volRef, onReady, onLocal }) {
       }, 1000)
     }).catch(() => {})
     return () => { dead = true; clearInterval(timer); try { p?.destroy?.() } catch {} ctl.current = null }
-  }, [id, admin])
+  }, [id])
   return <div ref={box} className="yt" />
 }
 
@@ -454,10 +460,13 @@ function Room({ pin, token, me, onLeave }) {
   const [vol, setVol] = useState(1)
   const isAdmin = !!people.find(p => p.id === me.id)?.admin
 
+  const [needsTap, setNeedsTap] = useState(false)
+  const [prog, setProg] = useState({ t: 0, d: 0, playing: false })
   const avatars = useRef({})
   const vid = useRef(), ws = useRef(), recorder = useRef(), chatEnd = useRef()
   const ctl = useRef(null), screen = useRef(), localRef = useRef(), volRef = useRef(1)
   const remote = useRef(false), pending = useRef(null), curVideo = useRef('')
+  const playingRef = useRef(false)   // реально ли сейчас играет у меня (для автоплея и синка)
   const send = o => ws.current?.readyState === 1 && ws.current.send(JSON.stringify(o))
 
   const toast = t => {
@@ -470,9 +479,11 @@ function Room({ pin, token, me, onLeave }) {
     const c = ctl.current
     if (!c || !m) return
     remote.current = true
-    if (Math.abs(c.time() - m.time) > 0.7) c.seek(m.time)
+    // сперва играем/ставим на паузу, и только потом перематываем — иначе на YouTube
+    // перемотка на ещё не запущенном плеере иногда не применяется и время сбрасывается на 0
     if (m.playing) c.play(); else c.pause()
-    setTimeout(() => (remote.current = false), 500)
+    if (Math.abs(c.time() - m.time) > 0.7) c.seek(m.time)
+    setTimeout(() => (remote.current = false), 900)
   }
 
   useEffect(() => {
@@ -486,7 +497,15 @@ function Room({ pin, token, me, onLeave }) {
       if (m.type === 'state') {
         pending.current = m; setTitle(m.title)
         if (m.video !== curVideo.current) { curVideo.current = m.video; setVideo(m.video) } else apply(m)
-      } else if (m.type === 'users') { m.users.forEach(p => { avatars.current[p.id] = p.avatar }); setPeople(m.users) }
+      } else if (m.type === 'users') {
+        m.users.forEach(p => { avatars.current[p.id] = p.avatar })
+        setPeople(prev => {
+          const wasAdmin = !!prev.find(p => p.id === me.id)?.admin
+          const nowAdmin = !!m.users.find(p => p.id === me.id)?.admin
+          if (!wasAdmin && nowAdmin) setTimeout(() => apply(pending.current), 50)  // стали админом — досинхронизируемся, но плеер не трогаем
+          return m.users
+        })
+      }
       else if (m.type === 'join') toast(`${m.name} подключился к комнате`)
       else if (m.type === 'leave') toast(`${m.name} вышел из комнаты`)
       else setMsgs(x => [...x, m])
@@ -497,14 +516,50 @@ function Room({ pin, token, me, onLeave }) {
   useEffect(() => { chatEnd.current?.scrollIntoView({ behavior: 'smooth' }) }, [msgs, tab])
   useEffect(() => { volRef.current = vol; ctl.current?.volume(vol) }, [vol, video])
 
+  // если сервер говорит «играет», а у меня по факту до сих пор пауза (браузер блокирует автовоспроизведение
+  // со звуком для тех, кто только что зашёл) — показываем кнопку «нажмите, чтобы присоединиться»
+  useEffect(() => {
+    const i = setInterval(() => setNeedsTap(!!pending.current?.playing && !playingRef.current && !!ctl.current), 1200)
+    return () => clearInterval(i)
+  }, [video])
+
+  function resync() {
+    remote.current = false
+    apply(pending.current)
+    setNeedsTap(false)
+  }
+
+  // полоска прогресса для админа на YouTube (нативная панель там всегда скрыта)
+  useEffect(() => {
+    if (!isAdmin || !video.startsWith('yt:')) return
+    const i = setInterval(() => {
+      const c = ctl.current
+      if (c) setProg({ t: c.time(), d: c.duration(), playing: c.playing() })
+    }, 500)
+    return () => clearInterval(i)
+  }, [isAdmin, video])
+
+  function ytToggle() {
+    const c = ctl.current; if (!c) return
+    c.playing() ? c.pause() : c.play()
+    setTimeout(local, 150)
+  }
+  function ytSeek(e) {
+    const c = ctl.current; if (!c) return
+    c.seek(+e.target.value); setProg(p => ({ ...p, t: +e.target.value }))
+    setTimeout(local, 150)
+  }
+
   const local = () => {
-    if (remote.current) return
     const c = ctl.current
     if (!c) return
+    if (remote.current) return
     if (!isAdmin) return apply(pending.current)   // зритель не управляет плеером
     send({ type: 'control', playing: c.playing(), time: c.time() })
   }
   localRef.current = local
+  const onPlayMark = () => { playingRef.current = true; local() }
+  const onPauseMark = () => { playingRef.current = false; local() }
 
   function sendChat(e) { e.preventDefault(); if (text.trim()) { send({ type: 'chat', text }); setText('') } }
 
@@ -539,19 +594,30 @@ function Room({ pin, token, me, onLeave }) {
             {video
               ? video.startsWith('yt:')
                 ? !people.length ? <div className="empty">Загружаем плеер…</div> : <>
-                    <YouTube key={video + isAdmin} id={video.slice(3)} admin={isAdmin} ctl={ctl} volRef={volRef}
-                             onReady={() => apply(pending.current)} onLocal={() => localRef.current()} />
+                    <YouTube key={video} id={video.slice(3)} startAt={pending.current?.time} ctl={ctl} volRef={volRef}
+                             onReady={() => apply(pending.current)}
+                             onLocal={st => { if (st !== undefined) playingRef.current = st === 1; localRef.current() }} />
                     {!isAdmin && <div className="block" />}
                   </>
-                : <video src={video} controls={isAdmin} playsInline onPlay={local} onPause={local} onSeeked={local}
+                : <video src={video} controls={isAdmin} playsInline onPlay={onPlayMark} onPause={onPauseMark} onSeeked={local}
                          onLoadedMetadata={() => apply(pending.current)}
                          ref={el => {
                            vid.current = el
-                           ctl.current = el ? { time: () => el.currentTime, playing: () => !el.paused, seek: t => { el.currentTime = t },
+                           ctl.current = el ? { time: () => el.currentTime, duration: () => el.duration || 0, playing: () => !el.paused, seek: t => { el.currentTime = t },
                              play: () => el.play().catch(() => {}), pause: () => el.pause(), volume: v => { el.volume = v } } : null
                          }} />
               : <div className="empty">Видео ещё не выбрано.{isAdmin ? '' : ' Его выберет админ комнаты.'}</div>}
+            {needsTap && (
+              <button className="tap" onClick={resync}>▶ Нажмите, чтобы присоединиться к просмотру</button>
+            )}
           </div>
+          {isAdmin && video.startsWith('yt:') && (
+            <div className="row ytbar">
+              <button className="sm" onClick={ytToggle}>{prog.playing ? 'Пауза' : 'Play'}</button>
+              <input className="range grow" type="range" min="0" max={Math.max(prog.d, 1)} step="1" value={Math.min(prog.t, prog.d || prog.t)} onChange={ytSeek} />
+              <span className="muted small">{fmtTime(prog.t)} / {fmtTime(prog.d)}</span>
+            </div>
+          )}
           <div className="row">
             {isAdmin
               ? <button onClick={() => setPicker(true)}>{video ? 'Сменить видео' : '+ Добавить видео'}</button>

@@ -208,3 +208,9 @@ img.avatar { object-fit: cover; display: block; }
 .count { background: #000; color: #fff; border-radius: 99px; padding: 0 7px; font-size: 12px; margin-left: 8px; font-weight: 600; }
 .live { color: #8ff0b8; }
 .factions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+
+/* кнопка «присоединиться к просмотру» и панель админа для YouTube */
+.tap { position: absolute; inset: auto 16px 16px 16px; z-index: 3; width: auto; padding: 13px 18px; border-radius: 99px;
+       box-shadow: 0 10px 40px rgba(0,0,0,.5); animation: fadein .3s var(--ease); }
+.ytbar { align-items: center; }
+.ytbar .range { flex: 1; width: auto; }
